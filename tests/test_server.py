@@ -181,6 +181,9 @@ class TestSearchCode:
         with patch("vecgrep.server.VectorStore.search", return_value=[low]):
             result = search_code("foo", str(tmp_path), top_k=5, min_score=0.35)
         assert "No results found" in result
+        assert "min_score" in result
+        assert "best score: " in result
+        assert "re-index" not in result
 
 
 # ---------------------------------------------------------------------------

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from tests.conftest import make_rows, make_unit_vecs
@@ -36,6 +37,36 @@ class TestSearch:
 
 
 
+class TestSearchWithAnnIndex:
+    """Search on a table large enough to get a real IVF-PQ index."""
+
+    ROW_COUNT = 600
+
+    @pytest.fixture()
+    def indexed(self, store):
+        vecs = make_unit_vecs(self.ROW_COUNT)
+        store.add_chunks(make_rows(self.ROW_COUNT), vecs)
+        assert store.build_index() is True
+        return store, vecs
+
+    def test_scores_match_exact_cosine_similarity(self, indexed):
+        store, vecs = indexed
+        query = make_unit_vecs(1, seed=7)[0]
+
+        results = store.search(query, top_k=8)
+
+        assert len(results) == 8
+        for result in results:
+            row = result["start_line"] - 1
+            assert result["score"] == pytest.approx(float(np.dot(vecs[row], query)), abs=1e-4)
+
+    def test_self_match_ranks_first_with_score_one(self, indexed):
+        store, vecs = indexed
+
+        for row in (0, 250, 599):
+            best = store.search(vecs[row], top_k=8)[0]
+            assert best["content"] == f"content_{row}"
+            assert best["score"] == pytest.approx(1.0, abs=1e-4)
 
 
 class TestDeleteFileChunks:

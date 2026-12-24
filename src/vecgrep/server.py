@@ -792,10 +792,17 @@ def search_code(query: str, path: str, top_k: int = 8, min_score: float = 0.35) 
             query_vec = emb_provider.embed([query])[0]
             results = store.search(query_vec, top_k=top_k)
 
+        if not results:
+            return "No results found. Try re-indexing with index_codebase()."
+
+        best_score = max(r["score"] for r in results)
         results = [r for r in results if r["score"] >= min_score]
 
         if not results:
-            return "No results found. Try re-indexing with index_codebase()."
+            return (
+                f"No results found above min_score={min_score:.2f} "
+                f"(best score: {best_score:.2f}). Try a lower min_score or a different query."
+            )
 
         lines = [f"Top {len(results)} results for: '{query}'\n"]
         for i, r in enumerate(results, 1):

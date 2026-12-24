@@ -13,6 +13,12 @@ import pyarrow as pa
 # Minimum chunks needed before building an ANN index (IVF-PQ requires enough data)
 _INDEX_MIN_ROWS = 256
 
+# IVF-PQ distances come from compressed vectors, so on their own they are far from
+# the real cosine distance. Search more partitions than the default, then rescore
+# this many candidates per requested result with the full vectors.
+_SEARCH_NPROBES = 100
+_SEARCH_REFINE_FACTOR = 30
+
 
 def _chunks_schema(dims: int) -> pa.Schema:
     """Return the chunks table schema for a given embedding dimensionality."""
@@ -300,6 +306,8 @@ class VectorStore:
         results = (
             self._table.search(query_vec.tolist())
             .metric("cosine")
+            .nprobes(_SEARCH_NPROBES)
+            .refine_factor(_SEARCH_REFINE_FACTOR)
             .limit(top_k)
             .to_list()
         )
