@@ -341,6 +341,49 @@ def test_collect_imports_python_relative(tmp_path: Path) -> None:
     assert any("helper" in r for r in result)
 
 
+def _write_package(root: Path) -> None:
+    (root / "pkg" / "sub").mkdir(parents=True)
+    for name in ("tasks", "utils", "app"):
+        (root / "pkg" / f"{name}.py").write_text("", encoding="utf-8")
+
+
+def test_collect_imports_python_names_from_own_package(tmp_path: Path) -> None:
+    _write_package(tmp_path)
+    source = "from . import tasks, utils as u, not_a_module\n"
+    result = _collect_imports_python(source, Path("pkg/app.py"), tmp_path)
+    assert sorted(result) == ["pkg/tasks", "pkg/utils"]
+
+
+def test_collect_imports_python_names_in_parentheses(tmp_path: Path) -> None:
+    _write_package(tmp_path)
+    source = "from . import (\n    tasks,  # noqa\n    utils,\n)\nimport app\n"
+    result = _collect_imports_python(source, Path("pkg/app.py"), tmp_path)
+    assert sorted(result) == ["pkg/tasks", "pkg/utils"]
+
+
+def test_collect_imports_python_parent_package(tmp_path: Path) -> None:
+    _write_package(tmp_path)
+    source = "from .. import tasks\nfrom ..utils import helper\n"
+    result = _collect_imports_python(source, Path("pkg/sub/mod.py"), tmp_path)
+    assert sorted(result) == ["pkg/tasks", "pkg/utils"]
+
+
+def test_build_keeps_files_with_relative_imports(tmp_path: Path) -> None:
+    """A relative import must not drop the whole file from the graph."""
+    project = tmp_path / "project"
+    (project / "pkg").mkdir(parents=True)
+    tasks = project / "pkg" / "tasks.py"
+    tasks.write_text("def run():\n    return 1\n", encoding="utf-8")
+    app = project / "pkg" / "app.py"
+    app.write_text("from . import tasks\n\nclass App:\n    pass\n", encoding="utf-8")
+
+    gs = GraphStore(tmp_path / "idx")
+
+    assert gs.build([tasks, app], project)["files"] == 2
+    assert gs.search("App")[0]["source_file"] == "pkg/app.py"
+    assert [n["id"] for n in gs.neighbors("pkg_app")["imports"]] == ["pkg_tasks"]
+
+
 def test_collect_imports_js_relative() -> None:
     source = "import Foo from './foo'\nimport Bar from '../bar'\n"
     result = _collect_imports_js(source)
