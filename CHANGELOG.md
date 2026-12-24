@@ -4,6 +4,23 @@ All notable changes to VecGrep are documented here.
 
 ---
 
+## [2.0.2] — 2026-12-25
+
+**After upgrading, run `index_codebase` with `force=True` once per project.** Indexes made
+with 1.5.0 to 2.0.1 can miss code or contain duplicates, and this repairs them.
+
+### Fixed
+
+- **Code missing from search after an edit** — re-indexing an edited file removed its
+  unchanged functions and classes from the index. This also happened with live sync. (#60)
+- **Duplicates with `force=True`** — `index_codebase` added every chunk again on each
+  run, and kept the chunks of deleted files. (#61)
+- **Growing index folder** — old versions of the data are now cleaned up, and files
+  are written in batches, so far fewer are created. An existing index shrinks the next
+  time you run `index_codebase`. (#62)
+
+---
+
 ## [2.0.1] — 2026-12-25
 
 ### Fixed

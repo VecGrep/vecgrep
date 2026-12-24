@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import numpy as np
 import pytest
 
@@ -67,6 +69,69 @@ class TestSearchWithAnnIndex:
             best = store.search(vecs[row], top_k=8)[0]
             assert best["content"] == f"content_{row}"
             assert best["score"] == pytest.approx(1.0, abs=1e-4)
+
+
+class TestReplaceFiles:
+    def test_replaces_several_files_and_leaves_others_alone(self, store):
+        for name in ("a.py", "it's.py", "other.py"):
+            store.add_chunks(make_rows(2, file_path=name), make_unit_vecs(2))
+
+        rows = make_rows(1, file_path="a.py", file_hash="new") + make_rows(3, file_path="it's.py")
+        store.replace_files(["a.py", "it's.py"], rows, make_unit_vecs(4))
+
+        paths = store._table.to_arrow()["file_path"].to_pylist()
+        assert sorted(paths) == ["a.py"] + ["it's.py"] * 3 + ["other.py"] * 2
+        assert store.get_file_hashes()["a.py"] == "new"
+
+    def test_delete_files_works_across_batches(self, store, monkeypatch):
+        monkeypatch.setattr("vecgrep.store._DELETE_BATCH_FILES", 2)
+        names = [f"{i}.py" for i in range(5)]
+        for name in names:
+            store.add_chunks(make_rows(1, file_path=name), make_unit_vecs(1))
+
+        store.delete_files(names[:4])
+
+        assert set(store.get_file_stats()) == {"4.py"}
+        assert store.status()["total_chunks"] == 1
+
+
+class TestCompact:
+    def _write_many_versions(self, store):
+        for i in range(25):
+            store.replace_file_chunks("a.py", make_rows(3, file_hash=str(i)), make_unit_vecs(3))
+
+    def test_deletes_old_versions_and_keeps_the_data(self, store, monkeypatch):
+        monkeypatch.setattr("vecgrep.store._VERSION_RETENTION", timedelta(0))
+        self._write_many_versions(store)
+        size_before = store.status()["index_size_bytes"]
+        assert store.needs_compaction()
+
+        store.compact()
+
+        assert not store.needs_compaction()
+        assert store.status()["index_size_bytes"] < size_before / 5
+        assert store.status()["total_chunks"] == 3
+        assert store.get_file_hashes() == {"a.py": "24"}
+        vec = make_unit_vecs(3)[1]
+        assert store.search(vec, top_k=1)[0]["content"] == "content_1"
+
+    def test_recent_versions_are_kept_for_other_readers(self, store):
+        self._write_many_versions(store)
+        reader = VectorStore(store.index_dir)
+        store.replace_file_chunks("a.py", make_rows(1), make_unit_vecs(1))
+
+        assert not store.needs_compaction()
+        store.compact()
+
+        assert len(reader.search(make_unit_vecs(3)[0], top_k=8)) == 3
+
+    def test_failure_is_logged_and_does_not_raise(self, store, monkeypatch, caplog):
+        def fail(**kwargs):
+            raise RuntimeError("commit conflict")
+
+        monkeypatch.setattr(store._table, "optimize", fail)
+        store.compact()
+        assert "Could not compact table chunks" in caplog.text
 
 
 class TestDeleteFileChunks:

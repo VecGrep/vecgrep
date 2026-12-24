@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from vecgrep.server import (
@@ -383,6 +386,139 @@ class TestWalkFiles:
 # ---------------------------------------------------------------------------
 # _do_index edge cases
 # ---------------------------------------------------------------------------
+
+
+def _indexed_functions(root: Path) -> list[str]:
+    """Names of the functions in the index, including any duplicates."""
+    with _get_store(str(root.resolve())) as store:
+        contents = store._table.to_arrow()["content"].to_pylist()
+    return sorted(re.findall(r"def (\w+)", "\n".join(contents)))
+
+
+class TestReindexKeepsTheRightChunks:
+    def test_editing_a_file_keeps_its_unchanged_functions(self, tmp_path):
+        source = "def login():\n    return 1\n\n\ndef invoice():\n    return 2\n"
+        file = _write_py(tmp_path, "app.py", source)
+        _do_index(str(tmp_path))
+
+        file.write_text(source + "\n\ndef report():\n    return 3\n")
+        _do_index(str(tmp_path))
+
+        assert _indexed_functions(tmp_path) == ["invoice", "login", "report"]
+
+    def test_editing_a_file_removes_its_deleted_functions(self, tmp_path):
+        source = "def login():\n    return 1\n\n\ndef invoice():\n    return 2\n"
+        file = _write_py(tmp_path, "app.py", source)
+        _do_index(str(tmp_path))
+
+        file.write_text("def login():\n    return 1\n")
+        _do_index(str(tmp_path))
+
+        assert _indexed_functions(tmp_path) == ["login"]
+
+    def test_live_sync_keeps_unchanged_functions(self, tmp_path):
+        root = tmp_path.resolve()
+        file = _write_py(root, "app.py", "def login():\n    return 1\n")
+        _do_index(str(root))
+
+        file.write_text("def login():\n    return 1\n\n\ndef invoice():\n    return 2\n")
+        LiveSyncHandler(str(root), [])._process_file(str(file))
+
+        assert _indexed_functions(root) == ["invoice", "login"]
+
+    def test_force_does_not_duplicate_chunks(self, tmp_path):
+        _write_py(tmp_path, "app.py", "def login():\n    return 1\n")
+        _do_index(str(tmp_path))
+
+        for _ in range(2):
+            assert "Indexed 1 file(s)" in _do_index(str(tmp_path), force=True)
+
+        assert _indexed_functions(tmp_path) == ["login"]
+
+    def test_force_removes_deleted_files(self, tmp_path):
+        old = _write_py(tmp_path, "old.py", "def old():\n    return 1\n")
+        _write_py(tmp_path, "app.py", "def login():\n    return 1\n")
+        _do_index(str(tmp_path))
+
+        old.unlink()
+        assert "1 orphan(s) removed" in _do_index(str(tmp_path), force=True)
+
+        assert _indexed_functions(tmp_path) == ["login"]
+
+    def test_force_repairs_missing_and_duplicate_chunks(self, tmp_path):
+        """Indexes made by 2.0.1 and older can have both."""
+        source = "def login():\n    return 1\n\n\ndef invoice():\n    return 2\n"
+        _write_py(tmp_path, "app.py", source)
+        _do_index(str(tmp_path))
+        with _get_store(str(tmp_path.resolve())) as store:
+            rows = store._table.to_arrow()
+            store._table.delete("content LIKE '%invoice%'")
+            store._table.add(rows.filter([("login" in c) for c in rows["content"].to_pylist()]))
+        assert _indexed_functions(tmp_path) == ["login", "login"]
+
+        _do_index(str(tmp_path), force=True)
+
+        assert _indexed_functions(tmp_path) == ["invoice", "login"]
+
+
+class TestWritesAndCleanup:
+    def _write_files(self, root: Path, count: int) -> None:
+        for i in range(count):
+            _write_py(root, f"f{i}.py", f"def func_{i}():\n    return {i}\n")
+
+    def test_files_are_written_in_batches(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("vecgrep.server.WRITE_BATCH_FILES", 10)
+        self._write_files(tmp_path, 25)
+        assert "Indexed 25 file(s), 25 chunk(s) added" in _do_index(str(tmp_path))
+
+        assert len(_indexed_functions(tmp_path)) == 25
+        with _get_store(str(tmp_path.resolve())) as store:
+            assert len(store._table.list_versions()) < 10
+
+    def test_finished_files_are_kept_when_embedding_fails(self, tmp_path):
+        self._write_files(tmp_path, 3)
+        calls = []
+
+        def embed(self, texts):
+            calls.append(texts)
+            if len(calls) == 3:
+                raise RuntimeError("network error")
+            return np.ones((len(texts), 384), dtype=np.float32)
+
+        with patch("vecgrep.embedder.LocalProvider.embed", embed):
+            assert index_codebase(str(tmp_path)) == "Error: network error"
+        assert len(_indexed_functions(tmp_path)) == 2
+
+        assert "Indexed 1 file(s)" in _do_index(str(tmp_path))
+        assert len(_indexed_functions(tmp_path)) == 3
+
+    def test_old_versions_are_cleaned_up_even_when_nothing_changed(self, tmp_path, monkeypatch):
+        file = _write_py(tmp_path, "a.py", "def foo(): pass\n")
+        for i in range(12):
+            file.write_text(f"def foo(): return {i}\n" + "\n" * i)
+            _do_index(str(tmp_path))
+        monkeypatch.setattr("vecgrep.store._VERSION_RETENTION", timedelta(0))
+
+        assert "Indexed 0 file(s)" in _do_index(str(tmp_path))
+
+        with _get_store(str(tmp_path.resolve())) as store:
+            assert len(store._table.list_versions()) <= 2
+        assert _indexed_functions(tmp_path) == ["foo"]
+
+    def test_live_sync_cleans_up_old_versions(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("vecgrep.store._VERSION_RETENTION", timedelta(0))
+        root = tmp_path.resolve()
+        file = _write_py(root, "a.py", "def foo(): pass\n")
+        _do_index(str(root))
+        handler = LiveSyncHandler(str(root), [])
+
+        for i in range(20):
+            file.write_text(f"def foo(): return {i}\n" + "\n" * i)
+            handler._process_file(str(file))
+
+        with _get_store(str(root)) as store:
+            assert len(store._table.list_versions()) <= 25
+        assert _indexed_functions(root) == ["foo"]
 
 
 class TestDoIndexEdgeCases:

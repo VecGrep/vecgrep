@@ -3,12 +3,24 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import logging
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import lancedb
 import numpy as np
 import pyarrow as pa
+
+_log = logging.getLogger(__name__)
+
+# LanceDB keeps the old version of a table after every write. Clean up once a table has
+# more old ones than this. Recent ones stay: another process may still be reading them.
+_MAX_OLD_VERSIONS = 20
+_VERSION_RETENTION = timedelta(minutes=1)
+
+# Keeps the SQL filter small when many files are deleted at once
+_DELETE_BATCH_FILES = 500
 
 # Minimum chunks needed before building an ANN index (IVF-PQ requires enough data)
 _INDEX_MIN_ROWS = 256
@@ -50,6 +62,11 @@ _meta_schema = pa.schema([
     pa.field("key", pa.string()),
     pa.field("value", pa.string()),
 ])
+
+
+def _sql_list(values: list[str]) -> str:
+    """Return values as a quoted and escaped SQL list, for use after IN."""
+    return "(" + ", ".join("'" + v.replace("'", "''") + "'" for v in values) + ")"
 
 
 class VectorStore:
@@ -174,16 +191,11 @@ class VectorStore:
             for r in rows
         }
 
-    def _upsert_file_stat(self, file_path: str, file_hash: str, mtime: float, size: int) -> None:
-        """Insert or replace one row in the file_stats table."""
-        safe = file_path.replace("'", "''")
-        self._file_stats_table.delete(f"file_path = '{safe}'")
-        self._file_stats_table.add([{
-            "file_path": file_path,
-            "file_hash": file_hash,
-            "mtime": mtime,
-            "size": size,
-        }])
+    def _upsert_file_stats(self, stats: list[dict]) -> None:
+        """Insert or replace rows in the file_stats table."""
+        paths = [stat["file_path"] for stat in stats]
+        self._file_stats_table.delete(f"file_path IN {_sql_list(paths)}")
+        self._file_stats_table.add(stats)
 
     def get_file_hashes(self) -> dict[str, str]:
         """Compatibility method for legacy callers."""
@@ -195,13 +207,19 @@ class VectorStore:
 
     def delete_file_chunks(self, file_path: str) -> None:
         """Remove all chunks and the file stat entry for a given file."""
-        safe = file_path.replace("'", "''")
-        self._table.delete(f"file_path = '{safe}'")
-        self._file_stats_table.delete(f"file_path = '{safe}'")
+        self.delete_files([file_path])
 
-    def add_chunks(self, rows: list[dict], vectors: np.ndarray) -> None:
+    def delete_files(self, file_paths: list[str]) -> None:
+        """Remove all chunks and file stat entries for the given files."""
+        for start in range(0, len(file_paths), _DELETE_BATCH_FILES):
+            batch = _sql_list(file_paths[start : start + _DELETE_BATCH_FILES])
+            self._table.delete(f"file_path IN {batch}")
+            self._file_stats_table.delete(f"file_path IN {batch}")
+
+    def add_chunks(self, rows: list[dict], vectors: np.ndarray) -> str:
         """
         Insert chunk rows with their embeddings and update the file_stats table.
+        Returns the prefix shared by the IDs of the new rows.
 
         rows: list of dicts with keys: file_path, start_line, end_line,
               content, file_hash, chunk_hash, mtime, size
@@ -210,11 +228,13 @@ class VectorStore:
         if len(rows) != len(vectors):
             raise ValueError("rows/vectors length mismatch")
 
+        # IDs must be new on every write. replace_files tells old and new rows apart by ID,
+        # so an unchanged chunk must not get the ID it had before.
+        write_id = uuid4().hex
         data = []
         for i, r in enumerate(rows):
-            row_id = f"{r['file_path']}_{r['start_line']}_{r['end_line']}_{r['chunk_hash']}"
             data.append({
-                "id": row_id,
+                "id": f"{write_id}_{i}",
                 "file_path": r["file_path"],
                 "start_line": r["start_line"],
                 "end_line": r["end_line"],
@@ -229,44 +249,61 @@ class VectorStore:
         if data:
             self._table.add(data)
 
-        # Update file_stats — one upsert per unique file in this batch
-        seen: dict[str, dict] = {}
-        for r in rows:
-            seen[r["file_path"]] = r
-        for fp, r in seen.items():
-            self._upsert_file_stat(fp, r["file_hash"], r.get("mtime", 0.0), r.get("size", 0))
+        # Update file_stats — one row per unique file in this batch
+        stats = {
+            r["file_path"]: {
+                "file_path": r["file_path"],
+                "file_hash": r["file_hash"],
+                "mtime": r.get("mtime", 0.0),
+                "size": r.get("size", 0),
+            }
+            for r in rows
+        }
+        if stats:
+            self._upsert_file_stats(list(stats.values()))
+        return write_id
 
     def replace_file_chunks(
         self, file_path: str, rows: list[dict], vectors: np.ndarray
     ) -> None:
-        """Replace chunks for a file: add new rows first, then delete old ones by ID.
+        """Replace the chunks of one file. See replace_files."""
+        self.replace_files([file_path], rows, vectors)
 
-        Adding before deleting means a crash leaves duplicates rather than gaps.
-        Duplicates are harmless and cleaned up on the next index run, whereas
-        gaps (from delete-then-add crashes) would cause files to disappear from search.
+    def replace_files(
+        self, file_paths: list[str], rows: list[dict], vectors: np.ndarray
+    ) -> None:
+        """Replace the chunks of some files, new or known, in as few writes as possible.
+
+        Adds the new rows first, then deletes the old ones. A crash in between leaves
+        duplicates rather than gaps. Duplicates are harmless and cleaned up on the next
+        index run, whereas gaps would cause files to disappear from search.
         """
-        if len(rows) != len(vectors):
-            raise ValueError("rows/vectors length mismatch")
+        write_id = self.add_chunks(rows, vectors)
+        self._table.delete(
+            f"file_path IN {_sql_list(file_paths)} AND NOT starts_with(id, '{write_id}')"
+        )
 
-        # Snapshot existing IDs before we add anything
-        safe = file_path.replace("'", "''")
-        existing_rows = (
-            self._table.search()
-            .where(f"file_path = '{safe}'")
-            .select(["id"])
-            .limit(None)
-            .to_list()
-        ) if self._table.count_rows() > 0 else []
-        old_ids = [r["id"] for r in existing_rows]
+    # ------------------------------------------------------------------
+    # Cleanup
+    # ------------------------------------------------------------------
 
-        # Add new chunks first — crash here leaves both old and new (duplicates, not gaps)
-        if rows:
-            self.add_chunks(rows, vectors)
+    def needs_compaction(self) -> bool:
+        """Return True once a table has piled up old versions that can be deleted."""
+        cutoff = datetime.now() - _VERSION_RETENTION  # LanceDB reports local time
+        return any(
+            sum(v["timestamp"] < cutoff for v in table.list_versions()) > _MAX_OLD_VERSIONS
+            for table in (self._table, self._file_stats_table, self._meta_table)
+        )
 
-        # Now remove only the old rows by their IDs
-        if old_ids:
-            escaped = ", ".join(f"'{i.replace(chr(39), chr(39)+chr(39))}'" for i in old_ids)
-            self._table.delete(f"id IN ({escaped})")
+    def compact(self) -> None:
+        """Merge small data files and delete old table versions to free disk space."""
+        for table in (self._table, self._file_stats_table, self._meta_table):
+            try:
+                table.optimize(cleanup_older_than=_VERSION_RETENTION)
+            except Exception:
+                # Another process may be writing. The index is still valid, only larger,
+                # and a later run cleans it up.
+                _log.warning("Could not compact table %s", table.name, exc_info=True)
 
     # ------------------------------------------------------------------
     # ANN index
