@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from vecgrep.server import (
     _OBSERVER_REGISTRY,
     LiveSyncHandler,
@@ -244,15 +246,53 @@ class TestGetIndexStatus:
         assert "Index size" in result
         assert "Min score" in result
 
-    def test_nonexistent_path_shows_zero_files(self, tmp_path):
-        # No indexing — status should still return without raising
+    def test_path_that_was_never_indexed_says_so(self, tmp_path):
         result = get_index_status(str(tmp_path))
-        assert "Files indexed:  0" in result
+        assert result.startswith("No index found for")
+        assert "index_codebase" in result
 
-    def test_exception_returns_error_string(self):
+    def test_nonexistent_path_returns_error(self):
+        assert get_index_status("/no/such/path") == "Error: path does not exist: /no/such/path"
+
+    def test_deleted_project_still_shows_its_index(self, tmp_path):
+        project = tmp_path / "project"
+        project.mkdir()
+        file = _write_py(project, "a.py", "def foo(): pass\n")
+        _do_index(str(project))
+        file.unlink()
+        project.rmdir()
+        assert "Files indexed:  1" in get_index_status(str(project))
+
+    def test_exception_returns_error_string(self, tmp_path):
+        _write_py(tmp_path, "a.py", "def foo(): pass\n")
+        _do_index(str(tmp_path))
         with patch("vecgrep.server._get_store", side_effect=RuntimeError("boom")):
-            result = get_index_status("/some/path")
-        assert "Error" in result
+            result = get_index_status(str(tmp_path))
+        assert result == "Error: boom"
+
+
+class TestNothingIsCreatedWithoutAnIndex:
+    """Reading must not leave an empty index folder behind."""
+
+    @pytest.fixture()
+    def home(self, tmp_path_factory, monkeypatch):
+        home = tmp_path_factory.mktemp("home")
+        monkeypatch.setattr("vecgrep.server.VECGREP_HOME", home)
+        return home
+
+    def test_status(self, home, tmp_path):
+        get_index_status(str(tmp_path))
+        get_index_status("/no/such/path")
+        assert list(home.iterdir()) == []
+
+    def test_hybrid_search(self, home, tmp_path):
+        assert "Run index_codebase first" in hybrid_search("foo", str(tmp_path))
+        assert hybrid_search("foo", "/no/such/path").startswith("Error: path does not exist")
+        assert list(home.iterdir()) == []
+
+    def test_search_code_on_nonexistent_path(self, home):
+        assert search_code("foo", "/no/such/path").startswith("Error: path does not exist")
+        assert list(home.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------
@@ -1085,10 +1125,6 @@ class TestGetIndexStatusProviderFields:
         assert "Dimensions" in result
         assert "local" in result
 
-    def test_status_unknown_path_has_defaults(self, tmp_path):
-        result = get_index_status(str(tmp_path))
-        assert "Provider" in result
-
 
 class TestResolveProvider:
     def test_unknown_provider_raises_value_error(self, tmp_path):
@@ -1330,6 +1366,8 @@ class TestHybridSearch:
         assert "No results" in result or "Error" in result
 
     def test_exception_returns_error(self, tmp_path):
+        _write_py(tmp_path, "a.py", "def foo(): pass\n")
+        _do_index(str(tmp_path))
         with patch("vecgrep.server._get_store", side_effect=RuntimeError("boom")):
             result = hybrid_search("Auth", str(tmp_path))
         assert "Error" in result
