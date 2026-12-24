@@ -12,6 +12,9 @@ All notable changes to VecGrep are documented here.
   unchanged functions and classes from the index. This also happened with live sync. (#60)
 - **Duplicates with `force=True`** — `index_codebase` added every chunk again on each
   run, and kept the chunks of deleted files. (#61)
+- **Growing index folder** — old versions of the data are now cleaned up, and files
+  are written in batches, so far fewer are created. An existing index shrinks the next
+  time you run `index_codebase`. (#62)
 
   Run `index_codebase` with `force=True` once per project to repair an existing index.
 

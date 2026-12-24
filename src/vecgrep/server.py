@@ -108,6 +108,7 @@ SUPPORTED_EXTENSIONS = {
 }
 
 MAX_FILE_BYTES = 512 * 1024  # 512 KB — skip very large files
+WRITE_BATCH_FILES = 50  # every write leaves an old table version behind, so write in batches
 EMBED_BATCH = 64
 
 # ---------------------------------------------------------------------------
@@ -442,6 +443,8 @@ class LiveSyncHandler(FileSystemEventHandler):
 
                 store.replace_file_chunks(fp_str, rows, vecs)
                 store.touch_last_indexed()
+                if store.needs_compaction():
+                    store.compact()
 
                 # Update Merkle tree incrementally (global lock prevents concurrent
                 # load-modify-save races across different file events)
@@ -553,6 +556,16 @@ def _walk_files(root: Path, gitignore_patterns: list[str]) -> list[Path]:
     return files
 
 
+def _write_batch(store: VectorStore, batch: dict[str, tuple[list[dict], np.ndarray]]) -> None:
+    """Write the chunks of some files, given as {file path: (rows, vectors)}, and empty it."""
+    if not batch:
+        return
+    rows = [row for file_rows, _ in batch.values() for row in file_rows]
+    vectors = np.concatenate([file_vectors for _, file_vectors in batch.values()])
+    store.replace_files(list(batch), rows, vectors)
+    batch.clear()
+
+
 def _do_index(
     path: str,
     force: bool = False,
@@ -598,78 +611,84 @@ def _do_index(
             # Orphan cleanup: remove chunks for files no longer on disk
             all_file_strs = {str(fp) for fp in all_files}
             orphan_paths = set(existing_stats) - all_file_strs
-            for p in orphan_paths:
-                store.delete_file_chunks(p)
+            store.delete_files(sorted(orphan_paths))
 
             files_changed = 0
             files_skipped = 0
             files_skipped_chunking = 0
             total_new_chunks = 0
 
-            for fp in all_files:
-                fp_str = str(fp)
+            batch: dict[str, tuple[list[dict], np.ndarray]] = {}
+            try:
+                for fp in all_files:
+                    fp_str = str(fp)
 
-                try:
-                    stat_res = fp.stat()
-                    current_mtime = stat_res.st_mtime
-                    current_size = stat_res.st_size
-                except OSError:
-                    files_skipped += 1
-                    continue
-
-                if not force:
-                    existing = existing_stats.get(fp_str)
-                    if (
-                        existing
-                        and existing["mtime"] == current_mtime
-                        and existing["size"] == current_size
-                    ):
+                    try:
+                        stat_res = fp.stat()
+                        current_mtime = stat_res.st_mtime
+                        current_size = stat_res.st_size
+                    except OSError:
                         files_skipped += 1
                         continue
 
-                # File changed or is new, calculate hash for metadata
-                file_hash = _sha256_file(fp)
-                is_existing = fp_str in existing_stats
+                    if not force:
+                        existing = existing_stats.get(fp_str)
+                        if (
+                            existing
+                            and existing["mtime"] == current_mtime
+                            and existing["size"] == current_size
+                        ):
+                            files_skipped += 1
+                            continue
 
-                chunks = chunk_file(fp_str)
-                if not chunks:
-                    files_skipped_chunking += 1
-                    # If it existed before but now has no chunks, clear it
-                    if is_existing:
-                        store.delete_file_chunks(fp_str)
-                    continue
+                    # File changed or is new, calculate hash for metadata
+                    file_hash = _sha256_file(fp)
+                    is_existing = fp_str in existing_stats
 
-                rows = [
-                    {
-                        "file_path": fp_str,
-                        "start_line": c.start_line,
-                        "end_line": c.end_line,
-                        "content": c.content,
-                        "file_hash": file_hash,
-                        "chunk_hash": _sha256_str(c.content),
-                        "mtime": current_mtime,
-                        "size": current_size,
-                    }
-                    for c in chunks
-                ]
-                texts = [c.content for c in chunks]
+                    chunks = chunk_file(fp_str)
+                    if not chunks:
+                        files_skipped_chunking += 1
+                        # If it existed before but now has no chunks, clear it
+                        if is_existing:
+                            store.delete_file_chunks(fp_str)
+                        continue
 
-                batch_size = emb_provider.batch_size
-                batch_vecs: list[np.ndarray] = []
-                for i in range(0, len(texts), batch_size):
-                    batch_vecs.append(emb_provider.embed(texts[i : i + batch_size]))
-                vecs = np.concatenate(batch_vecs)
+                    rows = [
+                        {
+                            "file_path": fp_str,
+                            "start_line": c.start_line,
+                            "end_line": c.end_line,
+                            "content": c.content,
+                            "file_hash": file_hash,
+                            "chunk_hash": _sha256_str(c.content),
+                            "mtime": current_mtime,
+                            "size": current_size,
+                        }
+                        for c in chunks
+                    ]
+                    texts = [c.content for c in chunks]
 
-                if is_existing:
-                    store.replace_file_chunks(fp_str, rows, vecs)
-                else:
-                    store.add_chunks(rows, vecs)
+                    batch_size = emb_provider.batch_size
+                    batch_vecs: list[np.ndarray] = []
+                    for i in range(0, len(texts), batch_size):
+                        batch_vecs.append(emb_provider.embed(texts[i : i + batch_size]))
+                    vecs = np.concatenate(batch_vecs)
 
-                files_changed += 1
-                total_new_chunks += len(chunks)
+                    batch[fp_str] = (rows, vecs)
+                    if len(batch) >= WRITE_BATCH_FILES:
+                        _write_batch(store, batch)
+
+                    files_changed += 1
+                    total_new_chunks += len(chunks)
+            finally:
+                # Also when embedding fails partway: keep the files that are done
+                _write_batch(store, batch)
 
             store.touch_last_indexed()
             store.set_provider_meta(emb_provider.name, emb_provider.model, emb_provider.dims)
+
+            if store.needs_compaction():
+                store.compact()
 
             # Build ANN index when files changed (enables sub-linear search on large repos)
             if files_changed > 0:
