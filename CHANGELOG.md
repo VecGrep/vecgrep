@@ -14,6 +14,10 @@ All notable changes to VecGrep are documented here.
   removed good results from `search_code`. `hybrid_search` is fixed too. (#48)
 - **`search_code` message when every result is below `min_score`** — it now shows
   the best score instead of suggesting a re-index.
+- **`.gitignore` matching** — patterns are now matched the way Git does it. Before,
+  `out/`, `/logs` and `!keep.txt` had no effect, so ignored build folders were
+  indexed. Run `index_codebase` once to remove those files from an existing index,
+  and `index_graph` with `force=True` to rebuild an existing graph. (#49)
 
 ---
 

@@ -49,6 +49,21 @@ def _write_py(path: Path, name: str, content: str) -> Path:
     return f
 
 
+def _write_gitignore_project(root):
+    """A project where only src/app.py and src/logs/keep.py are not ignored."""
+    (root / ".gitignore").write_text("# build output\nout/\nrelease/\n/logs\n")
+    for name in (
+        "src/app.py",
+        "src/logs/keep.py",
+        "out/bundle.py",
+        "release/app/copy.py",
+        "logs/gen.py",
+    ):
+        file = root / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("def f():\n    return 1\n")
+
+
 # ---------------------------------------------------------------------------
 # Indexing
 # ---------------------------------------------------------------------------
@@ -312,6 +327,11 @@ class TestWalkFiles:
         files = _walk_files(tmp_path, ["dist"])
         assert not any("dist" in str(f) for f in files)
 
+    def test_applies_gitignore_file_like_git(self, tmp_path):
+        _write_gitignore_project(tmp_path)
+        files = _walk_files(tmp_path, _load_gitignore(tmp_path))
+        assert {str(f.relative_to(tmp_path)) for f in files} == {"src/app.py", "src/logs/keep.py"}
+
     def test_skips_always_skip_dirs(self, tmp_path):
         skip = tmp_path / "node_modules"
         skip.mkdir()
@@ -326,6 +346,19 @@ class TestWalkFiles:
 
 
 class TestDoIndexEdgeCases:
+    def test_reindex_removes_files_that_became_ignored(self, tmp_path):
+        out = tmp_path / "out"
+        out.mkdir()
+        _write_py(out, "bundle.py", "def bundled(): pass\n")
+        _write_py(tmp_path, "app.py", "def app(): pass\n")
+        assert "Indexed 2 file(s)" in _do_index(str(tmp_path))
+
+        (tmp_path / ".gitignore").write_text("out/\n")
+        assert "1 orphan(s) removed" in _do_index(str(tmp_path))
+
+        with _get_store(str(tmp_path.resolve())) as store:
+            assert set(store.get_file_stats()) == {str(tmp_path.resolve() / "app.py")}
+
     def test_watch_flag_starts_watcher(self, tmp_path):
         _write_py(tmp_path, "a.py", "def foo(): pass\n")
         root_str = str(tmp_path.resolve())
@@ -728,6 +761,12 @@ class TestBuildMerkleTree:
         (tmp_path / "main.py").write_text("x=1")
         tree = _build_merkle_tree(tmp_path, ["vendor"])
         assert not any("vendor" in k for k in tree)
+
+    def test_applies_gitignore_file_like_git(self, tmp_path):
+        _write_gitignore_project(tmp_path)
+        tree = _build_merkle_tree(tmp_path, _load_gitignore(tmp_path))
+        files = {str(Path(k).relative_to(tmp_path)) for k in tree if Path(k).is_file()}
+        assert files == {"src/app.py", "src/logs/keep.py"}
 
     def test_nested_dirs(self, tmp_path):
         sub = tmp_path / "src"
