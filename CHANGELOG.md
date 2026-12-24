@@ -4,6 +4,19 @@ All notable changes to VecGrep are documented here.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **Search scores on projects with 256+ chunks** — results from the IVF-PQ index
+  are now rescored with the full vectors, so scores match the real cosine
+  similarity. Before, scores were far too low and the default `min_score` of 0.35
+  removed good results from `search_code`. `hybrid_search` is fixed too. (#48)
+- **`search_code` message when every result is below `min_score`** — it now shows
+  the best score instead of suggesting a re-index.
+
+---
+
 ## [2.0.0] — 2026-06-09
 
 ### Added
