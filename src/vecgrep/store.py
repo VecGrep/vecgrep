@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 import lancedb
 import numpy as np
@@ -210,11 +211,13 @@ class VectorStore:
         if len(rows) != len(vectors):
             raise ValueError("rows/vectors length mismatch")
 
+        # IDs must be new on every write. replace_file_chunks deletes the old rows by ID after
+        # adding the new ones, so an unchanged chunk must not get the ID it had before.
+        write_id = uuid4().hex
         data = []
         for i, r in enumerate(rows):
-            row_id = f"{r['file_path']}_{r['start_line']}_{r['end_line']}_{r['chunk_hash']}"
             data.append({
-                "id": row_id,
+                "id": f"{write_id}_{i}",
                 "file_path": r["file_path"],
                 "start_line": r["start_line"],
                 "end_line": r["end_line"],

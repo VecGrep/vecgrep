@@ -592,7 +592,8 @@ def _do_index(
             if force and stored_dims != emb_provider.dims:
                 store.drop_and_recreate_chunks(emb_provider.dims)
 
-            existing_stats = {} if force else store.get_file_stats()
+            # Needed with force too: it tells which files to replace and which are gone
+            existing_stats = store.get_file_stats()
 
             # Orphan cleanup: remove chunks for files no longer on disk
             all_file_strs = {str(fp) for fp in all_files}

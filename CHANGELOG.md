@@ -4,6 +4,19 @@ All notable changes to VecGrep are documented here.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **Code missing from search after an edit** — re-indexing an edited file removed its
+  unchanged functions and classes from the index. This also happened with live sync. (#60)
+- **Duplicates with `force=True`** — `index_codebase` added every chunk again on each
+  run, and kept the chunks of deleted files. (#61)
+
+  Run `index_codebase` with `force=True` once per project to repair an existing index.
+
+---
+
 ## [2.0.1] — 2026-12-25
 
 ### Fixed

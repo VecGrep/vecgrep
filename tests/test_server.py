@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from pathlib import Path
@@ -383,6 +384,79 @@ class TestWalkFiles:
 # ---------------------------------------------------------------------------
 # _do_index edge cases
 # ---------------------------------------------------------------------------
+
+
+def _indexed_functions(root: Path) -> list[str]:
+    """Names of the functions in the index, including any duplicates."""
+    with _get_store(str(root.resolve())) as store:
+        contents = store._table.to_arrow()["content"].to_pylist()
+    return sorted(re.findall(r"def (\w+)", "\n".join(contents)))
+
+
+class TestReindexKeepsTheRightChunks:
+    def test_editing_a_file_keeps_its_unchanged_functions(self, tmp_path):
+        source = "def login():\n    return 1\n\n\ndef invoice():\n    return 2\n"
+        file = _write_py(tmp_path, "app.py", source)
+        _do_index(str(tmp_path))
+
+        file.write_text(source + "\n\ndef report():\n    return 3\n")
+        _do_index(str(tmp_path))
+
+        assert _indexed_functions(tmp_path) == ["invoice", "login", "report"]
+
+    def test_editing_a_file_removes_its_deleted_functions(self, tmp_path):
+        source = "def login():\n    return 1\n\n\ndef invoice():\n    return 2\n"
+        file = _write_py(tmp_path, "app.py", source)
+        _do_index(str(tmp_path))
+
+        file.write_text("def login():\n    return 1\n")
+        _do_index(str(tmp_path))
+
+        assert _indexed_functions(tmp_path) == ["login"]
+
+    def test_live_sync_keeps_unchanged_functions(self, tmp_path):
+        root = tmp_path.resolve()
+        file = _write_py(root, "app.py", "def login():\n    return 1\n")
+        _do_index(str(root))
+
+        file.write_text("def login():\n    return 1\n\n\ndef invoice():\n    return 2\n")
+        LiveSyncHandler(str(root), [])._process_file(str(file))
+
+        assert _indexed_functions(root) == ["invoice", "login"]
+
+    def test_force_does_not_duplicate_chunks(self, tmp_path):
+        _write_py(tmp_path, "app.py", "def login():\n    return 1\n")
+        _do_index(str(tmp_path))
+
+        for _ in range(2):
+            assert "Indexed 1 file(s)" in _do_index(str(tmp_path), force=True)
+
+        assert _indexed_functions(tmp_path) == ["login"]
+
+    def test_force_removes_deleted_files(self, tmp_path):
+        old = _write_py(tmp_path, "old.py", "def old():\n    return 1\n")
+        _write_py(tmp_path, "app.py", "def login():\n    return 1\n")
+        _do_index(str(tmp_path))
+
+        old.unlink()
+        assert "1 orphan(s) removed" in _do_index(str(tmp_path), force=True)
+
+        assert _indexed_functions(tmp_path) == ["login"]
+
+    def test_force_repairs_missing_and_duplicate_chunks(self, tmp_path):
+        """Indexes made by 2.0.1 and older can have both."""
+        source = "def login():\n    return 1\n\n\ndef invoice():\n    return 2\n"
+        _write_py(tmp_path, "app.py", source)
+        _do_index(str(tmp_path))
+        with _get_store(str(tmp_path.resolve())) as store:
+            rows = store._table.to_arrow()
+            store._table.delete("content LIKE '%invoice%'")
+            store._table.add(rows.filter([("login" in c) for c in rows["content"].to_pylist()]))
+        assert _indexed_functions(tmp_path) == ["login", "login"]
+
+        _do_index(str(tmp_path), force=True)
+
+        assert _indexed_functions(tmp_path) == ["invoice", "login"]
 
 
 class TestDoIndexEdgeCases:
