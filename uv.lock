@@ -1944,7 +1944,7 @@ wheels = [
 
 [[package]]
 name = "vecgrep"
-version = "1.8.0"
+version = "2.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "fastembed" },
