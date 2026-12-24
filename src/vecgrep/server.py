@@ -141,6 +141,17 @@ def _get_store(path: str, dims: int = 384) -> VectorStore:
     return VectorStore(index_dir, dims=dims)
 
 
+def _has_index(root: Path) -> bool:
+    """Check for a vector index. Unlike _get_store, this never creates one."""
+    return (VECGREP_HOME / _project_hash(str(root)) / "lancedb").is_dir()
+
+
+def _no_index_message(path: str, root: Path) -> str:
+    if not root.exists():
+        return f"Error: path does not exist: {path}"
+    return f"No index found for {root}. Run index_codebase first."
+
+
 def _get_graph_store(path: str) -> GraphStore:
     index_dir = VECGREP_HOME / _project_hash(path)
     return GraphStore(index_dir)
@@ -752,6 +763,8 @@ def search_code(query: str, path: str, top_k: int = 8, min_score: float = 0.35) 
         top_k = max(1, min(top_k, 20))
         min_score = max(0.0, min(min_score, 1.0))
         root = Path(path).resolve()
+        if not _has_index(root) and not root.exists():
+            return _no_index_message(path, root)
 
         # Check if index has data
         with _get_store(str(root)) as store:
@@ -822,6 +835,9 @@ def get_index_status(path: str) -> str:
     """
     try:
         root = Path(path).resolve()
+        if not _has_index(root):
+            return _no_index_message(path, root)
+
         with _get_store(str(root)) as store:
             s = store.status()
 
@@ -1075,6 +1091,8 @@ def hybrid_search(
         alpha = max(0.0, min(alpha, 1.0))
         min_score = max(0.0, min(min_score, 1.0))
         root = Path(path).resolve()
+        if not _has_index(root):
+            return _no_index_message(path, root)
 
         # --- Vector search (fetch 3x candidates for re-ranking) ---
         candidate_k = min(top_k * 3, 60)

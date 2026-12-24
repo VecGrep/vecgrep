@@ -18,6 +18,9 @@ All notable changes to VecGrep are documented here.
   `out/`, `/logs` and `!keep.txt` had no effect, so ignored build folders were
   indexed. Run `index_codebase` once to remove those files from an existing index,
   and `index_graph` with `force=True` to rebuild an existing graph. (#49)
+- **Empty index folders** — `get_index_status` and `hybrid_search` no longer create
+  an empty index for a project that was never indexed. They say so instead. For a
+  path that does not exist, they and `search_code` return an error. (#50)
 
 ---
 
