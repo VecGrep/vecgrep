@@ -21,6 +21,9 @@ All notable changes to VecGrep are documented here.
 - **Empty index folders** — `get_index_status` and `hybrid_search` no longer create
   an empty index for a project that was never indexed. They say so instead. For a
   path that does not exist, they and `search_code` return an error. (#50)
+- **Relative imports in the graph** — `index_graph` no longer leaves out Python files
+  with imports such as `from . import x`, and now links the two files. Run it with
+  `force=True` to rebuild an existing graph. (#57)
 
 ---
 
