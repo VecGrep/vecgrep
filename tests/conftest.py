@@ -2,13 +2,35 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 # Import graph module here so its import-time tree-sitter probe runs before
 # test_chunker_ast.py replaces sys.modules["tree_sitter_languages"] with a mock.
 import vecgrep.graph  # noqa: F401
+from vecgrep import migrate, server
 from vecgrep.store import VectorStore
+
+
+def _use_vecgrep_home(home: Path) -> None:
+    server.VECGREP_HOME = home
+    server._WATCH_STATE_FILE = home / "watched.json"
+    migrate.VECGREP_HOME = home
+
+
+@pytest.fixture(autouse=True)
+def vecgrep_home(tmp_path_factory):
+    """Give each test its own index folder, so none of them touch the real ~/.vecgrep.
+
+    The real path is never put back: a live sync timer can fire after its test has
+    ended, and would then write to the developer's own data.
+    """
+    home = tmp_path_factory.mktemp("vecgrep_home")
+    _use_vecgrep_home(home)
+    yield home
+    server._stop_all_observers()
 
 
 @pytest.fixture()

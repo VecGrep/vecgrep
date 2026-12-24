@@ -517,6 +517,7 @@ class TestLiveSyncHandler:
         with patch.object(h, "_delete_file"):
             h.on_deleted(evt)
         mock_timer.cancel.assert_called_once()
+        h._debounce_timers[fp].cancel()  # a pending timer keeps pytest from exiting
 
     def test_process_file_nonexistent(self, tmp_path):
         """_process_file returns early if file doesn't exist."""
