@@ -225,16 +225,24 @@ def _collect_call_names(node: Any, language: str) -> list[str]:
 
 def _collect_imports_python(source: str, rel_path: Path, root: Path) -> list[str]:
     imported: list[str] = []
-    # Relative: from .sibling import x
-    for m in re.finditer(r"^from\s+(\.+)([\w.]*)\s+import", source, re.MULTILINE):
+    # Relative: from .sibling import x, or from . import sibling
+    relative = r"^from\s+(\.+)([\w.]*)\s+import\s*(\([^)]*\)|[^\n]*)"
+    for m in re.finditer(relative, source, re.MULTILINE):
         dots, module_path = len(m.group(1)), m.group(2)
         base = rel_path.parent
         for _ in range(dots - 1):
             base = base.parent
         if module_path:
             imported.append(str(base / module_path.replace(".", "/")))
-    # Absolute: import x.y or from x.y import z
-    for m in re.finditer(r"^(?:import|from)\s+([\w.]+)", source, re.MULTILINE):
+        else:
+            # The names can be modules or anything defined in the package itself
+            imported.extend(
+                str(base / name)
+                for name in re.findall(r"\w+", m.group(3))
+                if (root / base / f"{name}.py").is_file()
+            )
+    # Absolute: import x.y or from x.y import z. Must not match the dot of a relative import.
+    for m in re.finditer(r"^(?:import|from)\s+(\w[\w.]*)", source, re.MULTILINE):
         mod = m.group(1).replace(".", "/")
         for suffix in ("", ".py", "/__init__.py"):
             candidate = root / (mod + suffix)
