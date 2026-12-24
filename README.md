@@ -62,6 +62,8 @@ The graph score (`graph_score: 1.00`) overrides a misleading vector match whenev
 
 Incremental re-indexing via mtime/size checks skips unchanged files.
 
+Files ignored by the `.gitignore` in the project root are not indexed.
+
 ## Architecture
 
 ![Architecture](https://github.com/user-attachments/assets/519e76d5-c483-44a4-a1d4-6f3b99ed70fa)

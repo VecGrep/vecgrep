@@ -19,6 +19,7 @@ from watchdog.observers import Observer
 
 from vecgrep.chunker import chunk_file
 from vecgrep.embedder import EmbeddingProvider, _detect_device, get_provider
+from vecgrep.gitignore import is_ignored as _is_ignored_by_gitignore
 from vecgrep.graph import GraphStore
 from vecgrep.store import VectorStore
 
@@ -162,8 +163,8 @@ def _load_gitignore(root: Path) -> list[str]:
     patterns: list[str] = []
     if gitignore.exists():
         for line in gitignore.read_text(errors="ignore").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
+            # Keep the line as written: spaces can be part of a pattern
+            if line.strip() and not line.startswith("#"):
                 patterns.append(line)
     return patterns
 
@@ -236,7 +237,7 @@ def _build_merkle_tree(root: Path, gitignore: list[str]) -> dict[str, str]:
             if is_dir:
                 if entry.name in ALWAYS_SKIP_DIRS or entry.name.startswith("."):
                     continue
-                if _is_ignored_by_gitignore(rel, gitignore):
+                if _is_ignored_by_gitignore(rel, gitignore, is_dir=True):
                     continue
                 dh = _hash_dir(entry)
                 if dh:
@@ -500,19 +501,6 @@ def _ensure_watcher(root: Path, gitignore: list[str]) -> None:
     _save_watched_paths()
 
 
-def _is_ignored_by_gitignore(rel_path: str, patterns: list[str]) -> bool:
-    parts = Path(rel_path).parts
-    for pattern in patterns:
-        # Match against the full relative path
-        if fnmatch.fnmatch(rel_path, pattern):
-            return True
-        # Match against each path component
-        for part in parts:
-            if fnmatch.fnmatch(part, pattern):
-                return True
-    return False
-
-
 def _should_skip_file(file_path: Path) -> bool:
     name = file_path.name
     for pattern in ALWAYS_SKIP_PATTERNS:
@@ -537,7 +525,7 @@ def _walk_files(root: Path, gitignore_patterns: list[str]) -> list[Path]:
             d for d in dirnames
             if d not in ALWAYS_SKIP_DIRS
             and not _is_ignored_by_gitignore(
-                str(Path(dirpath).relative_to(root) / d), gitignore_patterns
+                str(Path(dirpath).relative_to(root) / d), gitignore_patterns, is_dir=True
             )
         ]
         for fname in filenames:
